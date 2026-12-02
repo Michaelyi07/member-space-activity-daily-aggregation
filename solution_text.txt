@@ -1,0 +1,135 @@
+# S3-TRK-009 Daily member/company activity aggregation — Delivery
+
+Public GitHub repository (anonymous-retrievable):
+https://github.com/Michaelyi07/member-space-activity-daily-aggregation
+Commit: 1ad785c47323f908d27ab2b1d0fa0a3cb2d609b8 (pushed 2026-12-02; repo created same day)
+
+All 4 acceptance criteria are exercised by tests against a real PostgreSQL 16.9 instance (no SQLite fallback, no mocking of the aggregation path). Full raw outputs ship in the repo (evidence/pytest_full_output.txt, evidence/backfill_cli_output.txt, evidence/env_versions.txt) and are pinned in verification_log.md.
+
+## Files delivered (every name exists in the repo at the commit above)
+
+```
+src/activity_daily/{__init__.py,config.py,db.py,models.py,aggregate.py,cli.py,__main__.py}
+migrations/{env.py,versions/0001_activity_daily.py}
+tests/{conftest.py,test_daily_aggregation.py}
+README.md  verification_log.md  delivery_brief.md
+pyproject.toml  requirements.txt  alembic.ini  pytest.ini
+evidence/{pytest_full_output.txt,backfill_cli_output.txt,env_versions.txt}
+```
+
+## Acceptance criteria mapping
+
+| AC (verbatim) | Where it is verified |
+|---|---|
+| The aggregated results of 1,000 fictional events match the manual calculations (test) | `tests/test_daily_aggregation.py::TestAC1CountsMatchHandComputed` — asserts every one of the 15 spec fields (10 counters + active + company_id) on every member_daily_activity row against a hand-computed expectation built independently in tests/conftest.py::_build_plan; also asserts the company_daily_activity fields and the run-log row. Raw output: evidence/pytest_full_output.txt, "PASSED". |
+| Re-running twice on the same date produces identical results (test) | `TestAC2RerunIdempotent` — runs aggregate_day twice and asserts the member+company row multisets and row counts are unchanged. |
+| Anonymous events before authentication are attributed to the corresponding contact (test) | `TestAC3AnonymousAttributedViaLink` — three linked anon_ids contribute to their contacts; the fourth (never linked) contributes nowhere; raw pre-auth events keep contact_id NULL after aggregation. |
+| The backfill command can process 7 consecutive days and output the row count for each day | `TestAC4BackfillSevenDays` — runs aggregate_range over 7 consecutive days and asserts the log sequence; live CLI run captured in evidence/backfill_cli_output.txt (7 lines, one per day, with member_rows per day). |
+
+Two defensive behaviours are covered by the same suite: advisory-lease contention writes a `skipped_locked` run-log row and leaves summaries untouched (`test_lease_contention_skips_without_writing`); a synthetic mid-run failure rolls back the transaction, leaves prior rows intact, records a `failed` run-log row, and fires the alert (`test_failure_rolls_back_and_alerts`).
+
+## Environment, versions, and how to reproduce
+
+Env-only config (no secrets in source): `ACTIVITY_DAILY_DATABASE_URL`, `ACTIVITY_DAILY_TEST_BASE_URL`. Everything else defaults. See README §Quick start.
+
+```
+Python 3.13.14 · PostgreSQL 16.9 (Visual C++ build 1943, 64-bit)
+SQLAlchemy 2.1.9 · Alembic 1.20.1 · pytest 9.2.0 · psycopg 3 (binary)
+```
+
+Reproduce:
+```
+set ACTIVITY_DAILY_TEST_BASE_URL=postgresql+psycopg://postgres@<db-host>:5432/postgres
+pip install -e ".[dev]"
+pytest tests/ -v
+# 6 passed
+```
+
+Backfill CLI (AC4):
+```
+set ACTIVITY_DAILY_DATABASE_URL=postgresql+psycopg://postgres@<db-host>:5433/activity_daily_test
+python -m activity_daily --start 2026-11-20 --end 2026-11-26
+```
+
+Raw output (verbatim from evidence/backfill_cli_output.txt):
+```
+2026-11-20 status=success member_rows=20 company_rows=4 duration_ms=291
+2026-11-21 status=success member_rows=0 company_rows=0 duration_ms=6
+2026-11-22 status=success member_rows=0 company_rows=0 duration_ms=4
+2026-11-23 status=success member_rows=0 company_rows=0 duration_ms=3
+2026-11-24 status=success member_rows=0 company_rows=0 duration_ms=6
+2026-11-25 status=success member_rows=0 company_rows=0 duration_ms=5
+2026-11-26 status=success member_rows=0 company_rows=0 duration_ms=4
+backfill complete: 7 day(s), all_success=True
+```
+
+Pytest summary (verbatim from evidence/pytest_full_output.txt):
+```
+tests/test_daily_aggregation.py::TestAC1CountsMatchHandComputed::test_1000_events_match_manual_calculation PASSED [ 16%]
+tests/test_daily_aggregation.py::TestAC2RerunIdempotent::test_double_run_produces_identical_results PASSED [ 33%]
+tests/test_daily_aggregation.py::TestAC3AnonymousAttributedViaLink::test_preauth_events_attributed_to_contact PASSED [ 50%]
+tests/test_daily_aggregation.py::TestAC4BackfillSevenDays::test_backfill_range_outputs_row_count_per_day PASSED [ 66%]
+tests/test_daily_aggregation.py::test_lease_contention_skips_without_writing PASSED [ 83%]
+tests/test_daily_aggregation.py::test_failure_rolls_back_and_alerts PASSED [100%]
+======================== 6 passed, 1 warning in 6.38s =========================
+```
+
+## Core implementation (key excerpts)
+
+The whole ticket turns on one function — aggregate_day in `src/activity_daily/aggregate.py`. Copy of the core (line numbers drift; see repo for the full file):
+
+```python
+def aggregate_day(session, stat_date, *, site_id, org_id, run_id=None, alert=None):
+    run_id = run_id or uuid.uuid4()
+    started = datetime.now(timezone.utc); t0 = time.perf_counter()
+
+    # Advisory lease: non-blocking; contending run is logged as skipped_locked.
+    got_lock = session.execute(
+        text("SELECT pg_try_advisory_lock(:k)"), {"k": config.ADVISORY_LOCK_KEY}
+    ).scalar_one()
+    if not got_lock:
+        # write AggregationRunLog(status='skipped_locked') and return cleanly
+        ...
+    try:
+        member_rows = _compute_member_rows(session, stat_date, site_id=site_id, org_id=org_id)
+        # Idempotency: DELETE then INSERT inside this same transaction.
+        session.execute(CompanyDailyActivity.__table__.delete().where(...))
+        session.execute(MemberDailyActivity.__table__.delete().where(...))
+        for row in member_rows:
+            session.add(MemberDailyActivity(id=uuid.uuid4(), created_by="aggregation-task", **row))
+        # company_daily_activity: aggregated from the same member rows in memory.
+        #   active_contacts = number of member rows with active=True.
+        for company_id, comp in by_company.items():
+            session.add(CompanyDailyActivity(
+                active_contacts=comp["active_contacts"],
+                member_rows=comp["member_rows"],
+                total_events=comp["total_events"], ...
+            ))
+        session.add(AggregationRunLog(status="success", duration_ms=..., ...))
+        session.commit()
+    except Exception as exc:
+        session.rollback()
+        # write failed run-log row in a fresh transaction, then
+        alert(f"aggregate_day {stat_date} site={site_id} failed after {duration_ms}ms: {msg}")
+        raise
+    finally:
+        # Session-scoped advisory lock is explicitly unlocked so long-lived
+        # workers do not hold the lease across days.
+        session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": config.ADVISORY_LOCK_KEY})
+        session.commit()
+```
+
+Pre-auth attribution (`_compute_member_rows`) joins pre-auth events (`contact_id IS NULL`) on `track_identity_link.anon_id`, and only rewrites nothing — attribution is read-side; raw events remain unchanged. Unattributed anon_ids (no link row) simply contribute no member rows, matching the ticket contract read-only semantics.
+
+EVENT_FIELD_MAP (aggregate.py) maps each of the ten spec event types (`launch`, `page_view`, `resource_view`, `resource_publish`, `connect_request`, `event_view`, `event_register`, `event_checkin`, `faq_ask`, `share`) onto the ten column names verbatim — no synonyms.
+
+## Conventions honoured
+
+- Business tables carry the convention columns verbatim: `id (UUID)`, `org_id`, `site_id`, `created_at`, `created_by`, `updated_at`, `deleted_at` (soft delete). See `BUSINESS_COLUMNS` in migrations/versions/0001_activity_daily.py.
+- Env-only config; no secrets in code; no third-party SDK beyond PostgreSQL client.
+- Fictional test data only (UUIDs derived from `//fiction/*` labels in tests/conftest.py); the client's name does not appear.
+- S2-CRM integration stubbed (crm_contact, track_identity_link, track_event carry contract columns as stubs); README "Dependencies and integration points" documents the contract for the real tickets.
+
+## Scope
+
+Aggregation task, models and migrations for the two summary tables, backfill command, tests. Excludes metrics API (TRK-010), page/funnel stats (TRK-011), real S2-CRM, other S3-TRK tickets. $120 flat, one revision.

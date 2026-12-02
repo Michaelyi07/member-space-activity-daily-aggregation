@@ -1,0 +1,21 @@
+============================= test session starts =============================
+platform win32 -- Python 3.13.14, pytest-9.2.0, pluggy-1.7.0 -- D:\tmp\delivery-venvs\2633\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\WorkBuddyProjects\clawhunt\deliverables\2633_activity_daily
+configfile: pytest.ini
+collecting ... collected 6 items
+
+tests/test_daily_aggregation.py::TestAC1CountsMatchHandComputed::test_1000_events_match_manual_calculation PASSED [ 16%]
+tests/test_daily_aggregation.py::TestAC2RerunIdempotent::test_double_run_produces_identical_results PASSED [ 33%]
+tests/test_daily_aggregation.py::TestAC3AnonymousAttributedViaLink::test_preauth_events_attributed_to_contact PASSED [ 50%]
+tests/test_daily_aggregation.py::TestAC4BackfillSevenDays::test_backfill_range_outputs_row_count_per_day PASSED [ 66%]
+tests/test_daily_aggregation.py::test_lease_contention_skips_without_writing PASSED [ 83%]
+tests/test_daily_aggregation.py::test_failure_rolls_back_and_alerts PASSED [100%]
+
+============================== warnings summary ===============================
+tests/test_daily_aggregation.py::TestAC1CountsMatchHandComputed::test_1000_events_match_manual_calculation
+  D:\tmp\delivery-venvs\2633\Lib\site-packages\alembic\config.py:604: DeprecationWarning: No path_separator found in configuration; falling back to legacy splitting on spaces, commas, and colons for prepend_sys_path.  Consider adding path_separator=os to Alembic config.
+    util.warn_deprecated(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 6 passed, 1 warning in 6.38s =========================

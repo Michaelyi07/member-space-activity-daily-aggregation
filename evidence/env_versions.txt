@@ -1,0 +1,4 @@
+Python 3.13.14
+PostgreSQL PostgreSQL 16.9, compiled by Visual C++ build 1943, 64-bit
+pip 26.1.2 from D:\tmp\delivery-venvs\2633\Lib\site-packages\pip (python 3.13)
+sqlalchemy=2.1.9 alembic=1.20.1 pytest=9.2.0
